@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.0 (2026-12-08)
+
+- グループ: 台帳の各セッションに groups を持たせ（`add --group` / `set --group` / `set --ungroup` / `set --clear-groups`。
+  1 つのセッションが複数のグループに入れる）、`list --group` / `start --group` / `stop --group` でグループ単位に扱えるように
+- `ensure <名前>|--group G`: 動いていればすぐ `running`、止まっていれば `start` と同じく稼働一覧に出るまで待って `started` を返す。
+  必要なときだけ起動する運用向け
+- mac のスクリプト（`mac/install-launchagent.sh`・`install-shortcut.sh`・`launch-session.py`）に実行権限が付くように
+  （v0.2.1 までは公開物で実行権限が落ちていた。`bash mac/...` で呼ぶ手順には影響なし）
+
 ## v0.2.1 (2026-11-26)
 
 - セッションの中で `/clear` すると sessionId が変わり、css が「停止」と誤表示していた（再起動すると `/clear` 前の会話が

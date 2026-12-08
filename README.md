@@ -32,6 +32,9 @@ VS Code を閉じて開き直すと最後のウィンドウが全部戻るのと
 | 再起動する | 「`foo win` を再起動して」 |
 | 削除する | 「`foo win` を削除して」（止めてから台帳から外す。会話そのものは残る） |
 | PC 起動時の復元対象から外す／戻す | 「`foo win` を自動起動の対象から外して」 |
+| グループに入れる・外す | 「`foo win` を `jannavi` グループに入れて」「`foo win` を `jannavi` グループから外して」 |
+| グループ単位で起動・停止・一覧 | 「`jannavi` グループを起動して」「`jannavi` グループを止めて」「`jannavi` グループの一覧を見せて」 |
+| 止まっていたら起動する（必要なときだけ起動する運用） | 「`foo win` を使える状態にして」（動いていればそのまま、止まっていれば起動して完了を返す） |
 | 起動先の仮想デスクトップを決める（Windows） | 「`foo win` は `作業` デスクトップで起動するようにして」 |
 | claude を更新して全部開き直す | 「全部再起動して」 |
 
@@ -53,17 +56,20 @@ VS Code を閉じて開き直すと最後のウィンドウが全部戻るのと
 ## コマンド（制御用セッションや手動操作向け）
 
 ```
-css list                       台帳と稼働状態（● 稼働中 / ○ 停止）
+css list [--group G]           台帳と稼働状態（● 稼働中 / ○ 停止。--group でそのグループだけ）
 css add <name> <cwd> [--start] [--no-autostart] [--desktop <名前|番号>] [--arg=<claude への追加引数>]...
 css adopt <name> [--move]      いま動いているセッションを名前で台帳に取り込む（--move ですぐウィンドウへ移す）
-css start <name>               起動（会話があれば --resume で引き継ぐ）
-css stop <name> [--force]      idle になるまで待って停止（--force は待たない）
+css start <name>|--group G     起動（会話があれば --resume で引き継ぐ）
+css ensure <name>|--group G    動いていればすぐ running、止まっていれば起動して started（start と同じく稼働を確かめるまで待つ）
+css stop <name>|--group G [--force]  idle になるまで待って停止（--force は待たない）
 css restart <name> [--detach] [--notify <名前>]
                                停止して起動し直す（制御用セッションが自分自身に使うときは --detach。
                                --notify で、起動し直したセッションに <名前> へ完了を知らせさせる）
 css remove <name> [--force]    停止して台帳から削除（会話そのものは消えない）
 css set <name> [--[no-]autostart] [--arg=...]... [--clear-args] [--desktop <名前|番号>] [--clear-desktop]
                                restore / restart-all の対象にするか切り替え・claude への追加引数・起動先の仮想デスクトップを変更
+css set <name> [--group G]... [--ungroup G]... [--clear-groups]
+                               グループに入れる・外す（1 つのセッションが複数のグループに入れる）
 css desktops                   仮想デスクトップの一覧（Windows）
 css restore [--update] [--delay <秒>]
                                autostart で止まっているものを全部起動（--update で先に claude update）
@@ -71,7 +77,12 @@ css restart-all [--no-update]  全部 idle まで待って閉じる → claude u
 ```
 
 - Windows では `.\windows\css.cmd`（PowerShell から）、それ以外では `python3 css.py` で呼ぶ。
-- どのコマンドも `--json` で機械可読な出力になる。
+- どのコマンドも `--json` で機械可読な出力になる。`start` / `stop` / `ensure` は、名前を指定すると
+  `{"name": ..., "result": ...}` を 1 つ、`--group` を指定するとその配列を返す。
+  `result` は start が `started` / `already-running` / `start-timeout`、ensure が `running` / `started` / `start-timeout`、
+  stop が `stopped` / `not-running` / `busy-timeout` / `stop-timeout`。
+- 必要なときだけ起動する運用では、そのセッションを `--no-autostart` にしておく（しないと restore / restart-all /
+  PC 起動時の復元で起き上がる）。使う前に `ensure`、終わったら `stop`。
 - `restart-all` は自分自身（制御用セッション）も止めるので、切り離したプロセスで動き、
   すぐに戻る。経過は `~/.claude-session-starter/logs/restart-*.log` に出る。
 - 台帳は `~/.claude-session-starter/sessions.json`（環境変数 `CSS_HOME` で変更可）。

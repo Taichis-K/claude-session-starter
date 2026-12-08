@@ -4,16 +4,18 @@
 このマシンで常駐させる Claude Code セッションを台帳で管理し、
 1 セッション = 1 ターミナルウィンドウで起動・停止・一括再起動する。
 
-  css list                       台帳と稼働状態の一覧
+  css list [--group G]           台帳と稼働状態の一覧（--group でそのグループだけ）
   css add <name> <cwd> [--start] 新しいセッションを台帳に登録
   css adopt <name> [--move]      いま動いているセッションを台帳に取り込む（--move ですぐウィンドウへ移す）
-  css start <name>               起動（会話があれば --resume で引き継ぐ）
-  css stop <name> [--force]      idle になるのを待って停止
+  css start <name>|--group G     起動（会話があれば --resume で引き継ぐ）
+  css ensure <name>|--group G    動いていればそのまま（running）、止まっていれば起動して返す
+  css stop <name>|--group G [--force]  idle になるのを待って停止
   css restart <name> [--detach] [--notify <名前>]
                                  停止して起動し直す（自分自身なら --detach。--notify で完了を知らせさせる）
   css remove <name> [--force]    停止して台帳から削除（会話自体は消さない）
   css set <name> [--[no-]autostart] [--arg=...]... [--clear-args] [--desktop <名前|番号>] [--clear-desktop]
                                  復元対象の切り替え・claude への追加引数・起動先の仮想デスクトップ（Windows）の変更
+                                 [--group G]... [--ungroup G]... [--clear-groups]  グループへの出し入れ
   css desktops                   仮想デスクトップの一覧（Windows）
   css restore [--update] [--delay <秒>]
                                  autostart のうち止まっているものを全部起動
@@ -335,10 +337,28 @@ def stop(entry: dict, force: bool = False, idle_timeout: float = 1800) -> dict:
     return {"name": entry["name"], "result": "stopped" if ok else "stop-timeout"}
 
 
-def status_rows() -> list[dict]:
+def members(group: str) -> list[dict]:
+    """台帳のうち group に入っているセッション（台帳の順）。"""
+    found = [e for e in load_registry() if group in e.get("groups", [])]
+    if not found:
+        raise CssError(f"グループ '{group}' に入っているセッションがありません")
+    return found
+
+
+def ensure(entry: dict) -> dict:
+    """動いていればすぐ running、止まっていれば start と同じく稼働一覧に出るまで待って返す。"""
+    entry = refresh(entry)
+    if entry["sessionId"] in live_sessions():
+        return {"name": entry["name"], "result": "running"}
+    return start(entry)
+
+
+def status_rows(group: str | None = None) -> list[dict]:
     live = live_sessions()
     rows = []
     for e in load_registry():
+        if group and group not in e.get("groups", []):
+            continue
         s = live.get(e["sessionId"])
         rows.append({**e, "running": bool(s), "status": s["status"] if s else "stopped",
                      "pid": s["pid"] if s else None})
@@ -398,20 +418,26 @@ def main(argv: list[str] | None = None) -> int:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--json", action="store_true", help="JSON で出力する")
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("list")
+    sub.add_parser("list").add_argument("--group", help="このグループのセッションだけ表示する")
     a = sub.add_parser("add")
     a.add_argument("name")
     a.add_argument("cwd")
     a.add_argument("--start", action="store_true")
     a.add_argument("--no-autostart", action="store_true")
     a.add_argument("--desktop", help="Windows: 起動先の仮想デスクトップ（名前か 1 始まりの番号）")
+    a.add_argument("--group", action="append", default=[], dest="groups",
+                   help="入れるグループ（複数回指定できる）")
     a.add_argument("--arg", action="append", default=[], dest="args",
                    help="claude に渡す追加引数（例: --arg=--model --arg=opus）")
     ad = sub.add_parser("adopt")
     ad.add_argument("name")
     ad.add_argument("--move", action="store_true",
                     help="今の場所で止めて、すぐ独立したウィンドウで起動し直す")
-    sub.add_parser("start").add_argument("name")
+    for cmd_name, help_text in (("start", "起動（会話があれば --resume で引き継ぐ）"),
+                                ("ensure", "動いていればそのまま、止まっていれば起動して返す")):
+        sp = sub.add_parser(cmd_name, help=help_text)
+        sp.add_argument("name", nargs="?")
+        sp.add_argument("--group", help="名前の代わりに、このグループのセッション全部を対象にする")
     rs = sub.add_parser("restart")
     rs.add_argument("name")
     rs.add_argument("--force", action="store_true", help="busy でも待たずに止める")
@@ -420,7 +446,8 @@ def main(argv: list[str] | None = None) -> int:
     rs.add_argument("--notify", metavar="NAME",
                     help="再起動後のセッションに、NAME へ完了を SendMessage させる")
     s = sub.add_parser("stop")
-    s.add_argument("name")
+    s.add_argument("name", nargs="?")
+    s.add_argument("--group", help="名前の代わりに、このグループのセッション全部を対象にする")
     s.add_argument("--force", action="store_true", help="busy でも待たずに止める")
     rm = sub.add_parser("remove")
     rm.add_argument("name")
@@ -435,6 +462,11 @@ def main(argv: list[str] | None = None) -> int:
     st.add_argument("--clear-args", action="store_true", help="追加引数を空にする")
     st.add_argument("--desktop", help="Windows: 起動先の仮想デスクトップ（名前か番号）")
     st.add_argument("--clear-desktop", action="store_true", help="起動先の仮想デスクトップ指定を外す")
+    st.add_argument("--group", action="append", default=[], dest="add_groups",
+                    help="グループに入れる（複数回指定できる）")
+    st.add_argument("--ungroup", action="append", default=[], dest="remove_groups",
+                    help="グループから外す（複数回指定できる）")
+    st.add_argument("--clear-groups", action="store_true", help="すべてのグループから外す")
     sub.add_parser("desktops", help="Windows: 仮想デスクトップの一覧")
     rst = sub.add_parser("restore")
     rst.add_argument("--update", action="store_true", help="起動する前に claude update する")
@@ -455,10 +487,28 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.cmd == "list":
-            rows = status_rows()
+            if args.group:
+                members(args.group)  # グループが空ならエラーにする
+            rows = status_rows(args.group)
             emit(rows, "\n".join(
                 f"{'●' if r['running'] else '○'} {r['name']:<28} {r['status']:<8} {r['cwd']}"
+                + (f"  [{', '.join(r['groups'])}]" if r.get("groups") else "")
                 for r in rows) or "(台帳は空です)")
+        elif args.cmd in ("start", "stop", "ensure"):
+            if bool(args.name) == bool(args.group):
+                raise CssError("セッション名か --group のどちらか一方を指定してください")
+            targets = members(args.group) if args.group else [find_entry(load_registry(), args.name)]
+            if args.cmd == "start":
+                res = [start(e) for e in targets]
+            elif args.cmd == "ensure":
+                res = [ensure(e) for e in targets]
+            else:
+                res = [stop(e, force=args.force) for e in targets]
+            lines = "\n".join(f"{r['name']}: {r['result']}"
+                              + (f"（desktop {r['desktop']}）" if r.get("desktop") else "")
+                              + (f"\n{r['hint']}" if r.get("hint") else "") for r in res)
+            # 名前指定なら 1 件のオブジェクト、--group なら配列で返す
+            emit(res if args.group else res[0], lines)
         elif args.cmd == "add":
             entries = load_registry()
             if any(e["name"] == args.name for e in entries):
@@ -470,6 +520,8 @@ def main(argv: list[str] | None = None) -> int:
                      "autostart": not args.no_autostart, "args": args.args}
             if args.desktop:
                 entry["desktop"] = args.desktop
+            if args.groups:
+                entry["groups"] = list(dict.fromkeys(args.groups))
             entries.append(entry)
             save_registry(entries)
             res = {"added": entry}
@@ -526,13 +578,6 @@ def main(argv: list[str] | None = None) -> int:
                         r["desktop"] = s["desktop"]
                 emit(r, f"{args.name}: stop={r['stop']} start={r.get('start', '-')}"
                         + (f" desktop={r['desktop']}" if r.get("desktop") else ""))
-        elif args.cmd == "start":
-            r = start(find_entry(load_registry(), args.name))
-            emit(r, f"{r['name']}: {r['result']}" + (f"（desktop {r['desktop']}）" if r.get("desktop") else "")
-                 + (f"\n{r['hint']}" if r.get("hint") else ""))
-        elif args.cmd == "stop":
-            r = stop(find_entry(load_registry(), args.name), force=args.force)
-            emit(r, f"{r['name']}: {r['result']}")
         elif args.cmd == "remove":
             # 動いていれば先に止める（作業中なら終わるまで待つ）。止められなければ削除しない
             r = stop(find_entry(load_registry(), args.name), force=args.force)
@@ -547,6 +592,15 @@ def main(argv: list[str] | None = None) -> int:
             e = find_entry(entries, args.name)
             if args.autostart is not None:
                 e["autostart"] = args.autostart
+            if args.clear_groups:
+                e.pop("groups", None)
+            if args.add_groups or args.remove_groups:
+                gs = [g for g in e.get("groups", []) if g not in args.remove_groups]
+                gs += [g for g in args.add_groups if g not in gs]
+                if gs:
+                    e["groups"] = gs
+                else:
+                    e.pop("groups", None)
             if args.clear_desktop:
                 e.pop("desktop", None)
             if args.desktop:
@@ -557,7 +611,8 @@ def main(argv: list[str] | None = None) -> int:
                 e["args"] = args.args
             save_registry(entries)
             emit(e, f"{args.name}: autostart={'on' if e.get('autostart', True) else 'off'} "
-                    f"args={e.get('args', [])} desktop={e.get('desktop', '-')}（args / desktop の変更は次の起動から有効）")
+                    f"args={e.get('args', [])} desktop={e.get('desktop', '-')} groups={e.get('groups', [])}"
+                    f"（args / desktop の変更は次の起動から有効）")
         elif args.cmd == "desktops":
             if not IS_WIN:
                 raise CssError("仮想デスクトップの指定は Windows のみ対応です")
