@@ -47,8 +47,10 @@ VS Code を閉じて開き直すと最後のウィンドウが全部戻るのと
 - 「今すぐウィンドウに移して」と頼むと、今の場所（VS Code のパネルなど）のセッションは止まり、
   新しいウィンドウで会話の続きから始まる。
 - ウィンドウを閉じるとそのセッションは止まるが、台帳には残る。「起動して」で会話の続きから戻る。
-- セッションの中で `/clear` すると会話（sessionId）が新しくなるが、css は同じ名前・同じフォルダで動いているセッションを
-  同じものとみなして台帳を追従させる。再起動すると `/clear` 後の会話で戻る。
+- セッションの中で `/clear` や `/resume` をすると会話（sessionId）が変わるが、css が開いたウィンドウでは、その場で台帳も
+  新しい会話に変わる。PC が急に再起動しても、最後に使っていた会話で戻る。`/clear` 前の会話には `back` で戻せる。
+- css 以外で起動して `adopt` しただけのセッションは、css で起動し直すまでこの仕組みが付かない。それまでは css のコマンドを
+  実行したときに、同じ名前・同じフォルダで動いているセッションを同じものとみなして追従する。
 - 作業中のセッションを止める・削除するときは、作業が終わるまで待ってから止める。
 - 別のセッションから制御用セッションへ頼むときは、宛先を名前（`session-starter <マシン名>`）で指定する。
   制御用セッションが再起動しても、名前宛てなら届く。
@@ -70,6 +72,10 @@ css set <name> [--[no-]autostart] [--arg=...]... [--clear-args] [--desktop <名�
                                restore / restart-all の対象にするか切り替え・claude への追加引数・起動先の仮想デスクトップを変更
 css set <name> [--group G]... [--ungroup G]... [--clear-groups]
                                グループに入れる・外す（1 つのセッションが複数のグループに入れる）
+css history <name>             これまでの会話の一覧（新しい順。以前の会話は 20 件まで）
+css back <name> [<sessionId>] [--force]
+                               以前の会話に戻す（省略時は 1 つ前。sessionId は先頭の数文字でよい）。
+                               動いていれば idle まで待って起動し直し、止まっていれば次の起動で開く
 css desktops                   仮想デスクトップの一覧（Windows）
 css restore [--update] [--delay <秒>]
                                autostart で止まっているものを全部起動（--update で先に claude update）
@@ -166,6 +172,11 @@ MIT License）に基づく。著作権表示と許諾表示はファイル冒頭
 ## 仕組みのメモ
 
 - 稼働状態は `claude agents --json`（pid / sessionId / name / status）で取る。1 回に 6 秒ほどかかる。
+- 起動するとき `claude --settings ~/.claude-session-starter/hooks/<id>.json` で SessionStart フックを付ける。
+  起動・再開・`/clear`・圧縮のたびに新しい sessionId が渡されるので、台帳をその場で書き換える（記録は
+  `~/.claude-session-starter/logs/session-start.log`）。ユーザーやプロジェクトの設定にあるフックもそのまま動く。
+  追加引数に `--settings` があれば、その内容にフックを足して渡す。
+- 台帳の書き換えは `sessions.lock` で 1 プロセスずつにしている。
 - 停止はプロセスの終了（Windows は TerminateProcess）。会話は随時ディスクに書かれているので
   `--resume` で戻る。busy の間は idle になるまで待つ。
 - 起動元の環境変数（`CLAUDE*`・`VSCODE_*`・`ELECTRON_*`・`NO_COLOR`・`FORCE_COLOR`）は

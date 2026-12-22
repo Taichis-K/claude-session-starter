@@ -16,6 +16,8 @@
   css set <name> [--[no-]autostart] [--arg=...]... [--clear-args] [--desktop <名前|番号>] [--clear-desktop]
                                  復元対象の切り替え・claude への追加引数・起動先の仮想デスクトップ（Windows）の変更
                                  [--group G]... [--ungroup G]... [--clear-groups]  グループへの出し入れ
+  css history <name>             これまでの会話（/clear などで切り替わる前の sessionId）の一覧
+  css back <name> [<sessionId>]  以前の会話に戻す（省略時は 1 つ前。動いていれば止めて起動し直す）
   css desktops                   仮想デスクトップの一覧（Windows）
   css restore [--update] [--delay <秒>]
                                  autostart のうち止まっているものを全部起動
@@ -26,6 +28,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import json
 import os
@@ -50,6 +53,8 @@ IS_MAC = sys.platform == "darwin"
 SCRUB_PREFIXES = ("CLAUDE", "VSCODE_", "ELECTRON_")
 SCRUB_NAMES = {"NO_COLOR", "FORCE_COLOR"}
 
+HOOK_CMD = "_session-start"  # SessionStart フックから呼ばれる内部コマンド
+
 
 class CssError(Exception):
     pass
@@ -57,17 +62,93 @@ class CssError(Exception):
 
 # ---------------------------------------------------------------- 台帳
 
+HISTORY_MAX = 20  # 1 セッションにつき控えておく以前の会話の数
+
+
+def _retry_io(fn):
+    """Windows では、別のプロセスが読み書きしている瞬間に PermissionError になることがあるので少し待ってやり直す。"""
+    for _ in range(50):
+        try:
+            return fn()
+        except PermissionError:
+            time.sleep(0.02)
+    return fn()
+
+
 def load_registry() -> list[dict]:
     if not REGISTRY.exists():
         return []
-    return json.loads(REGISTRY.read_text(encoding="utf-8"))
+    return json.loads(_retry_io(lambda: REGISTRY.read_text(encoding="utf-8")))
 
 
 def save_registry(entries: list[dict]) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    """edit_registry の中からだけ呼ぶ（ロックなしで書くと、同時に動いた別の書き込みを消してしまう）。"""
     tmp = REGISTRY.with_suffix(".tmp")
     tmp.write_text(json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(REGISTRY)
+    _retry_io(lambda: tmp.replace(REGISTRY))
+
+
+@contextlib.contextmanager
+def registry_lock(timeout: float = 10):
+    """台帳の読み書きを 1 プロセスずつにする。プロセスが落ちればロックは OS が外す。入れ子にはできない。"""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with open(DATA_DIR / "sessions.lock", "a+b") as f:
+        def lock(on: bool) -> None:
+            if IS_WIN:
+                import msvcrt
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK if on else msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB if on else fcntl.LOCK_UN)
+        end = time.monotonic() + timeout
+        while True:
+            try:
+                lock(True)
+                break
+            except OSError:
+                if time.monotonic() > end:
+                    raise CssError("台帳を別の処理が使用中です。少し待ってからやり直してください")
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            lock(False)
+
+
+@contextlib.contextmanager
+def edit_registry():
+    """台帳をロックして読み、with の中で変更された内容を書き戻す。例外が出たら書かない。"""
+    with registry_lock():
+        entries = load_registry()
+        before = json.dumps(entries)
+        yield entries
+        if json.dumps(entries) != before:
+            save_registry(entries)
+
+
+def now_iso() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def switch_session(e: dict, new: str, reason: str) -> None:
+    """台帳の 1 件を新しい sessionId に切り替え、それまでの ID を履歴に残す（edit_registry の中で呼ぶ）。"""
+    old = e["sessionId"]
+    if old == new:
+        return
+    hist = [h for h in e.get("history", []) if h["sessionId"] not in (old, new)]
+    hist.append({"sessionId": old, "until": now_iso(), "reason": reason})
+    e["history"] = hist[-HISTORY_MAX:]
+    e["sessionId"] = new
+    # mac: ウィンドウ ID の控えは sessionId 名なので付け替える（しないと stop で古いウィンドウが閉じない）
+    src = DATA_DIR / "windows" / old
+    if src.exists():
+        src.replace(DATA_DIR / "windows" / new)
+
+
+def public(e: dict) -> dict:
+    """表示用。履歴は長くなるので `history` コマンドでだけ見せる。"""
+    return {k: v for k, v in e.items() if k != "history"}
 
 
 def find_entry(entries: list[dict], name: str) -> dict:
@@ -93,6 +174,7 @@ def clean_env() -> dict:
 
 def live_sessions() -> dict[str, dict]:
     """claude agents --json の結果を sessionId をキーにして返す。"""
+    before = {e["name"]: e["sessionId"] for e in load_registry()}
     out = subprocess.run([claude_bin(), "agents", "--json"], capture_output=True, stdin=subprocess.DEVNULL,
                          text=True, encoding="utf-8", env=clean_env(), timeout=60)
     if out.returncode != 0:
@@ -100,7 +182,7 @@ def live_sessions() -> dict[str, dict]:
     # 終了直後のセッションがしばらく一覧に残るので、プロセスが消えたものは除く
     live = {s["sessionId"]: s for s in json.loads(out.stdout or "[]")
             if s.get("pid") and pid_alive(s["pid"])}
-    follow_session_changes(live)
+    follow_session_changes(live, before)
     return live
 
 
@@ -108,31 +190,102 @@ def _same_dir(a: str, b: str) -> bool:
     return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
 
 
-def follow_session_changes(live: dict[str, dict]) -> None:
-    """/clear などで会話が切り替わると、同じプロセスのまま sessionId が変わる。
+def _changed_recently(e: dict, seconds: float = 60) -> bool:
+    hist = e.get("history")
+    if not hist:
+        return False
+    age = dt.datetime.now().astimezone() - dt.datetime.fromisoformat(hist[-1]["until"])
+    return 0 <= age.total_seconds() < seconds
+
+
+def follow_session_changes(live: dict[str, dict], before: dict[str, str]) -> None:
+    """フックが付いていないセッション（css 以外で起動して adopt しただけのものなど）のための補助。
+
+    /clear などで会話が切り替わると、同じプロセスのまま sessionId が変わる。
     台帳の sessionId が動いていないとき、同じ名前・同じフォルダで動いているセッションが 1 つだけあれば、
-    それを同じセッションとみなして台帳の sessionId を書き換える（以後の停止・再起動は新しい会話を扱う）。"""
-    entries = load_registry()
-    claimed = {e["sessionId"] for e in entries}
-    changed = False
-    for e in entries:
-        if e["sessionId"] in live:
-            continue
-        cands = [s for s in live.values()
-                 if s.get("name") == e["name"] and _same_dir(s.get("cwd", ""), e["cwd"])
-                 and s["sessionId"] not in claimed]
-        if len(cands) == 1:
-            old, new = e["sessionId"], cands[0]["sessionId"]
-            claimed.discard(old)
-            e["sessionId"] = new
-            claimed.add(new)
-            changed = True
-            # mac: ウィンドウ ID の控えは sessionId 名なので付け替える（しないと stop で古いウィンドウが閉じない）
-            src = DATA_DIR / "windows" / old
-            if src.exists() and not (DATA_DIR / "windows" / new).exists():
-                src.rename(DATA_DIR / "windows" / new)
-    if changed:
-        save_registry(entries)
+    それを同じセッションとみなして台帳の sessionId を書き換える（以後の停止・再起動は新しい会話を扱う）。
+
+    live は取得に数秒かかり古いことがあるので、取得の前（before）から台帳が変わったものと、
+    変わったばかりのものは触らない（フックが書いた新しい ID を古い ID に戻してしまうため）。"""
+    if all(sid in live for sid in before.values()):
+        return
+    with edit_registry() as entries:
+        claimed = {e["sessionId"] for e in entries}
+        for e in entries:
+            if e["sessionId"] in live or before.get(e["name"]) != e["sessionId"] or _changed_recently(e):
+                continue
+            cands = [s for s in live.values()
+                     if s.get("name") == e["name"] and _same_dir(s.get("cwd", ""), e["cwd"])
+                     and s["sessionId"] not in claimed]
+            if len(cands) == 1:
+                claimed.discard(e["sessionId"])
+                switch_session(e, cands[0]["sessionId"], "follow")
+                claimed.add(e["sessionId"])
+
+
+# ---------------------------------------------------------------- SessionStart フック
+
+def hook_settings(entry: dict) -> tuple[Path | None, list[str]]:
+    """会話が切り替わるたびに css へ知らせる SessionStart フックの設定ファイルを作る。
+
+    (設定ファイル, claude に渡す追加引数) を返す。追加引数に --settings があれば、その内容に足し合わせる
+    （--settings を 2 つ渡すと片方しか効かないため）。読めないときはフックを付けず、引数もそのまま返す。"""
+    rest, given = [], None
+    it = iter(entry.get("args", []))
+    for a in it:
+        if a == "--settings":
+            given = next(it, "")
+        elif a.startswith("--settings="):
+            given = a.split("=", 1)[1]
+        else:
+            rest.append(a)
+    settings: dict = {}
+    try:
+        if given is not None:
+            text = given if given.lstrip().startswith("{") else \
+                (Path(entry["cwd"]) / Path(given).expanduser()).read_text(encoding="utf-8-sig")
+            settings = json.loads(text)
+        py = Path(sys.executable)
+        if py.name.lower() == "pythonw.exe" and py.with_name("python.exe").exists():
+            py = py.with_name("python.exe")
+        settings.setdefault("hooks", {}).setdefault("SessionStart", []).append({"hooks": [{
+            "type": "command", "command": str(py), "timeout": 15,
+            "args": [str(Path(__file__).resolve()), HOOK_CMD, str(DATA_DIR.resolve()), entry["id"]]}]})
+    except (OSError, ValueError, AttributeError):
+        return None, list(entry.get("args", []))
+    d = DATA_DIR / "hooks"
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / f"{entry['id']}.json"
+    f.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
+    return f, rest
+
+
+def on_session_start(home: str, entry_id: str) -> int:
+    """フックの本体。標準出力は会話に入ってしまうので何も出さず、失敗してもセッションの邪魔をしない。"""
+    global DATA_DIR, REGISTRY, LOG_DIR
+    DATA_DIR = Path(home)
+    REGISTRY, LOG_DIR = DATA_DIR / "sessions.json", DATA_DIR / "logs"
+    msg = None
+    try:
+        data = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+        new, source = str(uuid.UUID(data["session_id"])), str(data.get("source", ""))
+        with edit_registry() as entries:
+            e = next((e for e in entries if e.get("id") == entry_id), None)
+            if e and e["sessionId"] != new:
+                other = next((o["name"] for o in entries if o["sessionId"] == new), None)
+                if other:
+                    msg = f"{e['name']}: {new} は '{other}' の会話なので台帳を変えない（{source}）"
+                else:
+                    msg = f"{e['name']}: {e['sessionId']} -> {new}（{source}）"
+                    switch_session(e, new, source)
+    except Exception as ex:  # noqa: BLE001
+        msg = f"失敗 id={entry_id}: {type(ex).__name__}: {ex}"
+    if msg:
+        with contextlib.suppress(OSError):
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            with open(LOG_DIR / "session-start.log", "a", encoding="utf-8") as f:
+                f.write(f"[{now_iso()}] {msg}\n")
+    return 0
 
 
 def refresh(entry: dict) -> dict:
@@ -223,10 +376,16 @@ def open_window(entry: dict, prompt: str | None = None) -> None:
     # 名前・追加引数・プロンプトには空白や日本語が入るので、コマンドラインでは渡さない。
     # 起動内容を JSON ファイルに書き、ランチャーにはそのパスだけを渡す（読んだら消す）。
     # 引数は claude にそのまま渡す配列として組み立てる。
+    with edit_registry() as entries:  # フックが台帳のどの 1 件かを見分けるための、変わらない ID
+        e = find_entry(entries, entry["name"])
+        entry["id"] = e.setdefault("id", uuid.uuid4().hex)
+    settings, extra_args = hook_settings(entry)
     resume = has_transcript(entry["sessionId"])
     claude_args = ["--name", entry["name"], "--remote-control", entry["name"]]
     claude_args += ["--resume" if resume else "--session-id", entry["sessionId"]]
-    claude_args += list(entry.get("args", []))
+    if settings:
+        claude_args += ["--settings", str(settings)]
+    claude_args += extra_args
     if prompt:
         claude_args.append(prompt)  # claude の位置引数 = 最初のプロンプト
     spec_dir = DATA_DIR / "launch"
@@ -251,7 +410,9 @@ def open_window(entry: dict, prompt: str | None = None) -> None:
                              capture_output=True, text=True, stdin=subprocess.DEVNULL)
         m = re.search(r"window id (\d+)", out.stdout)
         if m:
-            mac_window_file(entry["sessionId"]).write_text(m.group(1), encoding="utf-8")
+            # 控えを書く前にフックが sessionId を変えていることがあるので、ロックの中で今の ID を読んで使う
+            with registry_lock():
+                mac_window_file(refresh(entry)["sessionId"]).write_text(m.group(1), encoding="utf-8")
     else:
         raise CssError(f"未対応の OS です: {sys.platform}")
 
@@ -306,7 +467,7 @@ def start(entry: dict, timeout: float = 60, prompt: str | None = None) -> dict:
     before = terminal_windows() if IS_WIN and entry.get("desktop") else {}
     open_window(entry, prompt)
     desktop = move_to_desktop(entry, before)
-    ok = wait_until(lambda: entry["sessionId"] in live_sessions(), timeout)
+    ok = wait_until(lambda: refresh(entry)["sessionId"] in live_sessions(), timeout)
     extra = {"desktop": desktop} if desktop else {}
     if ok:
         return {"name": entry["name"], "result": "started", **extra}
@@ -326,14 +487,16 @@ def stop(entry: dict, force: bool = False, idle_timeout: float = 1800) -> dict:
         if time.monotonic() > deadline:
             return {"name": entry["name"], "result": "busy-timeout"}
         time.sleep(5)
-        s = live_sessions().get(sid)
+        live = live_sessions()
+        sid = refresh(entry)["sessionId"]  # 待っている間に /clear されることがある
+        s = live.get(sid)
     if not s:
         return {"name": entry["name"], "result": "not-running"}
     kill_pid(s["pid"])
     # claude agents の一覧は終了後もしばらく残るので、プロセスの消滅で判定する
     ok = wait_until(lambda: not pid_alive(s["pid"]), 30, interval=0.5)
     if ok:
-        close_mac_window(sid)
+        close_mac_window(refresh(entry)["sessionId"])
     return {"name": entry["name"], "result": "stopped" if ok else "stop-timeout"}
 
 
@@ -360,9 +523,36 @@ def status_rows(group: str | None = None) -> list[dict]:
         if group and group not in e.get("groups", []):
             continue
         s = live.get(e["sessionId"])
-        rows.append({**e, "running": bool(s), "status": s["status"] if s else "stopped",
+        rows.append({**public(e), "running": bool(s), "status": s["status"] if s else "stopped",
                      "pid": s["pid"] if s else None})
     return rows
+
+
+def back(entry: dict, target: str | None, force: bool = False) -> dict:
+    """以前の会話に戻す。動いていれば止めて起動し直す。止まっていれば台帳だけ変え、次の起動で開く。"""
+    name = entry["name"]
+    live = live_sessions()
+    entry = refresh(entry)
+    past = [h["sessionId"] for h in reversed(entry.get("history", [])) if has_transcript(h["sessionId"])]
+    found = [s for s in past if s.startswith(target)] if target else past[:1]
+    if len(found) != 1:
+        raise CssError(f"'{name}' の戻り先が {len(found)} 件です。`history` で確かめて sessionId を指定してください"
+                       if target else f"'{name}' には戻れる以前の会話がありません")
+    res = {"name": name, "from": entry["sessionId"], "to": found[0]}
+    running = entry["sessionId"] in live
+    if running:
+        res["stop"] = stop(entry, force=force)["result"]
+        if res["stop"] not in ("stopped", "not-running"):
+            raise CssError(f"'{name}' を停止できなかったので戻していません（{res['stop']}）")
+    with edit_registry() as entries:
+        e = find_entry(entries, name)
+        if any(o is not e and o["sessionId"] == found[0] for o in entries):
+            raise CssError(f"{found[0]} は別のセッションの会話として台帳にあります")
+        res["from"] = e["sessionId"]
+        switch_session(e, found[0], "back")
+    if running:
+        res["start"] = start(entry)["result"]
+    return res
 
 
 def restart_all(update: bool, log) -> list[dict]:
@@ -407,6 +597,9 @@ def spawn_detached(argv: list[str], log_path: Path, stdout_to_log: bool = False)
 # ---------------------------------------------------------------- CLI
 
 def main(argv: list[str] | None = None) -> int:
+    raw = sys.argv[1:] if argv is None else argv
+    if len(raw) == 3 and raw[0] == HOOK_CMD:
+        return on_session_start(raw[1], raw[2])
     # pythonw（タスクスケジューラから起動）では出力先が無く、エラーも消えてしまうのでログへ書く
     if sys.stdout is None or sys.stderr is None:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -467,6 +660,11 @@ def main(argv: list[str] | None = None) -> int:
     st.add_argument("--ungroup", action="append", default=[], dest="remove_groups",
                     help="グループから外す（複数回指定できる）")
     st.add_argument("--clear-groups", action="store_true", help="すべてのグループから外す")
+    sub.add_parser("history", help="これまでの会話の一覧").add_argument("name")
+    bk = sub.add_parser("back", help="以前の会話に戻す")
+    bk.add_argument("name")
+    bk.add_argument("session", nargs="?", help="戻り先の sessionId（先頭の数文字でよい。省略時は 1 つ前）")
+    bk.add_argument("--force", action="store_true", help="busy でも待たずに止める")
     sub.add_parser("desktops", help="Windows: 仮想デスクトップの一覧")
     rst = sub.add_parser("restore")
     rst.add_argument("--update", action="store_true", help="起動する前に claude update する")
@@ -510,9 +708,6 @@ def main(argv: list[str] | None = None) -> int:
             # 名前指定なら 1 件のオブジェクト、--group なら配列で返す
             emit(res if args.group else res[0], lines)
         elif args.cmd == "add":
-            entries = load_registry()
-            if any(e["name"] == args.name for e in entries):
-                raise CssError(f"'{args.name}' は登録済みです")
             cwd = str(Path(args.cwd).expanduser().resolve())
             if not Path(cwd).is_dir():
                 raise CssError(f"ディレクトリがありません: {cwd}")
@@ -522,15 +717,16 @@ def main(argv: list[str] | None = None) -> int:
                 entry["desktop"] = args.desktop
             if args.groups:
                 entry["groups"] = list(dict.fromkeys(args.groups))
-            entries.append(entry)
-            save_registry(entries)
+            with edit_registry() as entries:
+                if any(e["name"] == args.name for e in entries):
+                    raise CssError(f"'{args.name}' は登録済みです")
+                entries.append(entry)
             res = {"added": entry}
             if args.start:
                 res["start"] = start(entry)
             emit(res, f"登録しました: {args.name}" + (f"（{res['start']['result']}）" if args.start else ""))
         elif args.cmd == "adopt":
-            entries = load_registry()
-            if any(e["name"] == args.name for e in entries):
+            if any(e["name"] == args.name for e in load_registry()):
                 raise CssError(f"'{args.name}' は登録済みです")
             match = [s for s in live_sessions().values() if s.get("name") == args.name]
             if len(match) != 1:
@@ -538,8 +734,10 @@ def main(argv: list[str] | None = None) -> int:
             m = match[0]
             entry = {"name": args.name, "cwd": m["cwd"], "sessionId": m["sessionId"],
                      "autostart": True, "args": []}
-            entries.append(entry)
-            save_registry(entries)
+            with edit_registry() as entries:
+                if any(e["name"] == args.name for e in entries):
+                    raise CssError(f"'{args.name}' は登録済みです")
+                entries.append(entry)
             res = {"adopted": entry}
             if args.move:
                 # 今の場所（VS Code など）で止めて、独立したウィンドウで会話の続きから起動する
@@ -583,36 +781,52 @@ def main(argv: list[str] | None = None) -> int:
             r = stop(find_entry(load_registry(), args.name), force=args.force)
             if r["result"] not in ("stopped", "not-running"):
                 raise CssError(f"'{args.name}' を停止できなかったので削除していません（{r['result']}）")
-            entries = load_registry()
-            save_registry([e for e in entries if e["name"] != args.name])
+            with edit_registry() as entries:
+                e = find_entry(entries, args.name)
+                entries.remove(e)
+            if e.get("id"):
+                (DATA_DIR / "hooks" / f"{e['id']}.json").unlink(missing_ok=True)
             emit({"removed": args.name, "stop": r["result"]},
                  f"停止して台帳から削除しました: {args.name}（会話は残っています）")
         elif args.cmd == "set":
-            entries = load_registry()
-            e = find_entry(entries, args.name)
-            if args.autostart is not None:
-                e["autostart"] = args.autostart
-            if args.clear_groups:
-                e.pop("groups", None)
-            if args.add_groups or args.remove_groups:
-                gs = [g for g in e.get("groups", []) if g not in args.remove_groups]
-                gs += [g for g in args.add_groups if g not in gs]
-                if gs:
-                    e["groups"] = gs
-                else:
+            with edit_registry() as entries:
+                e = find_entry(entries, args.name)
+                if args.autostart is not None:
+                    e["autostart"] = args.autostart
+                if args.clear_groups:
                     e.pop("groups", None)
-            if args.clear_desktop:
-                e.pop("desktop", None)
-            if args.desktop:
-                e["desktop"] = args.desktop
-            if args.clear_args:
-                e["args"] = []
-            if args.args:
-                e["args"] = args.args
-            save_registry(entries)
-            emit(e, f"{args.name}: autostart={'on' if e.get('autostart', True) else 'off'} "
+                if args.add_groups or args.remove_groups:
+                    gs = [g for g in e.get("groups", []) if g not in args.remove_groups]
+                    gs += [g for g in args.add_groups if g not in gs]
+                    if gs:
+                        e["groups"] = gs
+                    else:
+                        e.pop("groups", None)
+                if args.clear_desktop:
+                    e.pop("desktop", None)
+                if args.desktop:
+                    e["desktop"] = args.desktop
+                if args.clear_args:
+                    e["args"] = []
+                if args.args:
+                    e["args"] = args.args
+            emit(public(e), f"{args.name}: autostart={'on' if e.get('autostart', True) else 'off'} "
                     f"args={e.get('args', [])} desktop={e.get('desktop', '-')} groups={e.get('groups', [])}"
                     f"（args / desktop の変更は次の起動から有効）")
+        elif args.cmd == "history":
+            live_sessions()  # フックの付いていないセッションの切り替わりもここで反映する
+            e = find_entry(load_registry(), args.name)
+            rows = [{"sessionId": e["sessionId"], "current": True, "hasTranscript": has_transcript(e["sessionId"])}]
+            rows += [{**h, "current": False, "hasTranscript": has_transcript(h["sessionId"])}
+                     for h in reversed(e.get("history", []))]
+            emit(rows, "\n".join(
+                f"{'●' if h['current'] else '○'} {h['sessionId']}  "
+                + ("今の会話" if h["current"] else f"{h['until']} まで（{h['reason']}）")
+                + ("" if h["hasTranscript"] else "  ※会話の記録なし") for h in rows))
+        elif args.cmd == "back":
+            r = back(find_entry(load_registry(), args.name), args.session, force=args.force)
+            emit(r, f"{r['name']}: {r['from']} -> {r['to']}"
+                    + (f"（start: {r['start']}）" if "start" in r else "（次の起動で開きます）"))
         elif args.cmd == "desktops":
             if not IS_WIN:
                 raise CssError("仮想デスクトップの指定は Windows のみ対応です")
