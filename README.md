@@ -85,10 +85,13 @@ css restart-all [--no-update]  全部 idle まで待って閉じる → claude u
 - Windows では `.\windows\css.cmd`（PowerShell から）、それ以外では `python3 css.py` で呼ぶ。
 - どのコマンドも `--json` で機械可読な出力になる。`start` / `stop` / `ensure` は、名前を指定すると
   `{"name": ..., "result": ...}` を 1 つ、`--group` を指定するとその配列を返す。
-  `result` は start が `started` / `already-running` / `start-timeout`、ensure が `running` / `started` / `start-timeout`、
+  `result` は start が `started` / `started-desktop-failed` / `already-running` / `start-timeout`、
+  ensure が `running` / `started` / `started-desktop-failed` / `start-timeout`、
   stop が `stopped` / `not-running` / `busy-timeout` / `stop-timeout`。
 - 必要なときだけ起動する運用では、そのセッションを `--no-autostart` にしておく（しないと restore / restart-all /
   PC 起動時の復元で起き上がる）。使う前に `ensure`、終わったら `stop`。
+- `restart-all` は全部を止め終えてから起動し直す。作業中のセッションがあると終わるまで待つ（1 件につき最大 30 分）ので、
+  その間、先に止まったセッションは消えたままになる。何を待っているかはログに出る。制御用セッションは最後に止め、最初に起動する。
 - `restart-all` は自分自身（制御用セッション）も止めるので、切り離したプロセスで動き、
   すぐに戻る。経過は `~/.claude-session-starter/logs/restart-*.log` に出る。
 - 台帳は `~/.claude-session-starter/sessions.json`（環境変数 `CSS_HOME` で変更可）。
@@ -107,7 +110,7 @@ css restart-all [--no-update]  全部 idle まで待って閉じる → claude u
 ```
 
 - Windows の非公開の仕組み（仮想デスクトップの内部 COM インターフェース）を使うので、Windows の大型アップデートで
-  動かなくなることがある。動かないときも起動自体は成功し、結果に `desktop=failed: …` と理由が出る。
+  動かなくなることがある。動かないときも起動自体は成功し、結果が `started-desktop-failed` になり `desktop=failed: …` に理由が出る。
 - 開いたウィンドウは一瞬いまのデスクトップに出てから、指定のデスクトップへ移る。
 - mac は未対応（指定しても無視される）。
 

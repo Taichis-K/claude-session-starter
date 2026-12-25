@@ -22,6 +22,8 @@ param(
     [Parameter(Position = 2)][string]$Desktop
 )
 $ErrorActionPreference = 'Stop'
+# css は UTF-8 として読む。既定（日本語環境では CP932）のままだと、デスクトップ名や失敗の理由が文字化けする
+try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }  # コンソールが無いとき
 
 $src = @'
 using System;
@@ -88,6 +90,13 @@ namespace CssVDesk {
         [return: MarshalAs(UnmanagedType.IUnknown)] object QueryService(ref Guid service, ref Guid riid);
     }
 
+    // 公開されている API（移動できたかの確認に使う）
+    [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("A5CD92FF-29BE-454C-8D04-D82879FB3F1B")]
+    internal interface IVirtualDesktopManager {
+        bool IsWindowOnCurrentVirtualDesktop(IntPtr hwnd);
+        Guid GetWindowDesktopId(IntPtr hwnd);
+    }
+
     public static class VDesk {
         static IVirtualDesktopManagerInternal mgr;
         static IApplicationViewCollection views;
@@ -125,6 +134,13 @@ namespace CssVDesk {
             return r;
         }
 
+        // ウィンドウが今あるデスクトップの ID
+        public static string Where(IntPtr hwnd) {
+            var m = (IVirtualDesktopManager)Activator.CreateInstance(
+                Type.GetTypeFromCLSID(new Guid("AA509086-5CA9-4C25-8F95-589D3C07B48A")));
+            return m.GetWindowDesktopId(hwnd).ToString();
+        }
+
         public static void Move(IntPtr hwnd, int index) {
             Init();
             IApplicationView view;
@@ -157,7 +173,15 @@ if ($idx -lt 0 -or $idx -ge $names.Count) {
     exit 2
 }
 try {
-    [CssVDesk.VDesk]::Move([IntPtr][long]$Hwnd, $idx)
+    # 移動の呼び出しが成功しても移っていないことがありうるので、実際の場所を確かめる
+    $want = [CssVDesk.VDesk]::Ids()[$idx]
+    $ok = $false
+    foreach ($i in 1..10) {
+        [CssVDesk.VDesk]::Move([IntPtr][long]$Hwnd, $idx)
+        Start-Sleep -Milliseconds 300
+        if ([CssVDesk.VDesk]::Where([IntPtr][long]$Hwnd) -eq $want) { $ok = $true; break }
+    }
+    if (-not $ok) { throw '移動を実行しましたが、指定のデスクトップに移っていません' }
 } catch {
     [Console]::Error.WriteLine("移動に失敗しました: $($_.Exception.InnerException.Message ?? $_.Exception.Message)")
     exit 1

@@ -362,12 +362,16 @@ def move_to_desktop(entry: dict, before: dict[int, str], timeout: float = 20) ->
 
     if not wait_until(find, timeout, interval=0.3):
         return "failed: 新しいウィンドウが見つからない"
-    out = subprocess.run(["pwsh", "-NoProfile", "-File", str(APP_DIR / "windows" / "vdesk.ps1"),
-                          "move", str(hwnd), str(target)],
-                         capture_output=True, text=True, encoding="utf-8", errors="replace",
-                         stdin=subprocess.DEVNULL, env=clean_env(), timeout=60)
+    try:
+        out = subprocess.run(["pwsh", "-NoProfile", "-File", str(APP_DIR / "windows" / "vdesk.ps1"),
+                              "move", str(hwnd), str(target)],
+                             capture_output=True, text=True, encoding="utf-8", errors="replace",
+                             stdin=subprocess.DEVNULL, env=clean_env(), timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        return f"failed: {type(ex).__name__}"
     if out.returncode != 0:
-        return "failed: " + (out.stderr or out.stdout).strip().splitlines()[-1]
+        lines = (out.stderr or out.stdout).strip().splitlines()
+        return "failed: " + (lines[-1] if lines else f"終了コード {out.returncode}")
     return f"moved: {target}"
 
 
@@ -470,20 +474,27 @@ def start(entry: dict, timeout: float = 60, prompt: str | None = None) -> dict:
     ok = wait_until(lambda: refresh(entry)["sessionId"] in live_sessions(), timeout)
     extra = {"desktop": desktop} if desktop else {}
     if ok:
-        return {"name": entry["name"], "result": "started", **extra}
+        # 起動はしたが指定の仮想デスクトップに無いときは、見落とさないよう結果を分ける
+        failed = desktop.startswith("failed")
+        return {"name": entry["name"], "result": "started-desktop-failed" if failed else "started", **extra}
     return {"name": entry["name"], "result": "start-timeout", **extra,
             "hint": "初めて使うフォルダだと、ウィンドウが「このフォルダを信頼しますか？」で止まっている。"
                     "人に承認してもらってから `list` で running になったか確認する。"}
 
 
-def stop(entry: dict, force: bool = False, idle_timeout: float = 1800) -> dict:
+def stop(entry: dict, force: bool = False, idle_timeout: float = 1800, on_wait=None) -> dict:
+    """on_wait は、作業中なので終わるのを待ち始めるときに 1 回呼ばれる（ログ用）。"""
     # claude agents は 1 回 6 秒ほどかかるので、呼ぶ回数を最小にする
     live = live_sessions()
     entry = refresh(entry)
     sid = entry["sessionId"]
     s = live.get(sid)
     deadline = time.monotonic() + idle_timeout
+    waited = False
     while s and not force and s.get("status") == "busy":
+        if on_wait and not waited:
+            on_wait()
+        waited = True
         if time.monotonic() > deadline:
             return {"name": entry["name"], "result": "busy-timeout"}
         time.sleep(5)
@@ -491,7 +502,8 @@ def stop(entry: dict, force: bool = False, idle_timeout: float = 1800) -> dict:
         sid = refresh(entry)["sessionId"]  # 待っている間に /clear されることがある
         s = live.get(sid)
     if not s:
-        return {"name": entry["name"], "result": "not-running"}
+        return {"name": entry["name"], "result": "not-running",
+                **({"note": "作業の終わりを待っている間に、css 以外の操作で終了した"} if waited else {})}
     kill_pid(s["pid"])
     # claude agents の一覧は終了後もしばらく残るので、プロセスの消滅で判定する
     ok = wait_until(lambda: not pid_alive(s["pid"]), 30, interval=0.5)
@@ -560,17 +572,30 @@ def restart_all(update: bool, log) -> list[dict]:
     entries = load_registry()
     # 止まっていたもの（autostart 対象）も含めて、最後に全部起動し直す
     targets = [e for e in entries if e["sessionId"] in live or e.get("autostart", True)]
+    # 制御用セッションは最後に止めて最初に起動する。先に止めると、ほかの作業が終わるのを待つ間ずっと使えず、
+    # 起動に失敗したように見える
+    targets.sort(key=lambda e: not _same_dir(e["cwd"], str(APP_DIR)))
     log(f"対象: {[e['name'] for e in targets]}")
-    for e in targets:
-        r = stop(e)
-        log(f"stop {e['name']}: {r['result']}")
+    for e in reversed(targets):
+        # 1 件の失敗で中断すると、止めたセッションが起動されないまま残るので、記録して続ける
+        try:
+            r = stop(e, on_wait=lambda: log(f"stop {e['name']}: 作業中なので終わるのを待っています（最大 30 分）"))
+            log(f"stop {e['name']}: {r['result']}" + (f"（{r['note']}）" if r.get("note") else ""))
+        except Exception as ex:  # noqa: BLE001
+            log(f"stop {e['name']}: error {type(ex).__name__}: {ex}")
     if update:
-        out = subprocess.run([claude_bin(), "update"], capture_output=True, stdin=subprocess.DEVNULL, text=True,
-                             encoding="utf-8", errors="replace", env=clean_env(), timeout=600)
-        log(f"claude update (exit {out.returncode}):\n{out.stdout}{out.stderr}")
+        try:
+            out = subprocess.run([claude_bin(), "update"], capture_output=True, stdin=subprocess.DEVNULL, text=True,
+                                 encoding="utf-8", errors="replace", env=clean_env(), timeout=600)
+            log(f"claude update (exit {out.returncode}):\n{out.stdout}{out.stderr}")
+        except Exception as ex:  # noqa: BLE001
+            log(f"claude update: error {type(ex).__name__}: {ex}")
     results = []
     for e in targets:
-        r = start(e)
+        try:
+            r = start(e)
+        except Exception as ex:  # noqa: BLE001
+            r = {"name": e["name"], "result": f"error {type(ex).__name__}: {ex}"}
         log(f"start {e['name']}: {r['result']}" + (f" desktop={r['desktop']}" if r.get("desktop") else ""))
         results.append(r)
     return results
